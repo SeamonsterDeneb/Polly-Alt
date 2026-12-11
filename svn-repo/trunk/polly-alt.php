@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Polly Alt
  * Description: Like a parrot on a pirate's shoulder, Polly Alt tells your blind and low-vision users exactly what's on the horizon using Gemini AI.
- * Version: 1.2.0
+ * Version: 1.6.0
  * Author: Captain Accessible, SeaMonster Studios
  * Author URI: https://www.seamonsterstudios.com
  * Text Domain: polly-alt
@@ -12,7 +12,7 @@
 
 if ( ! defined( 'ABSPATH' ) ) exit;
 
-define( 'POLLY_ALT_VERSION', '1.2.0' );
+define( 'POLLY_ALT_VERSION', '1.6.0' );
 define( 'POLLY_ALT_PLUGIN_FILE', __FILE__ );
 
 // =============================================================================
@@ -334,6 +334,7 @@ add_filter( 'manage_media_columns', function ( $columns ) {
 
 add_action( 'manage_media_custom_column', function ( $column_name, $attachment_id ) {
     if ( 'polly_alt_col' !== $column_name ) return;
+    if ( ! wp_attachment_is_image( $attachment_id ) ) return;
 
     $alt      = get_post_meta( $attachment_id, '_wp_attachment_image_alt', true );
     $field_id = 'polly-list-alt-' . absint( $attachment_id );
@@ -374,8 +375,13 @@ add_action( 'wp_ajax_polly_save_alt', function () {
         wp_send_json_error( [ 'message' => 'Post is not a media attachment.' ], 400 );
     }
 
-    $alt_text = sanitize_text_field( wp_unslash( $_POST['alt_text'] ?? '' ) );
-    update_post_meta( $attachment_id, '_wp_attachment_image_alt', $alt_text );
+    $alt_text      = sanitize_text_field( wp_unslash( $_POST['alt_text'] ?? '' ) );
+    $only_if_empty = ! empty( $_POST['only_if_empty'] );
+    $existing_alt  = $only_if_empty ? get_post_meta( $attachment_id, '_wp_attachment_image_alt', true ) : '';
+
+    if ( ! $only_if_empty || '' === trim( (string) $existing_alt ) ) {
+        update_post_meta( $attachment_id, '_wp_attachment_image_alt', $alt_text );
+    }
 
     // Store the persistent decorative state in the WordPress post meta database
     if ( isset( $_POST['is_decorative'] ) ) {
@@ -548,6 +554,14 @@ function polly_flatten_blocks( $blocks ) {
                 'blockName' => $block['blockName'],
                 'attrs'     => $block['attrs'] ?? [],
                 'text'      => $text,
+                'innerHTML' => $block['innerHTML'] ?? '',
+            ];
+        } elseif ( trim( (string) ( $block['innerHTML'] ?? '' ) ) !== '' ) {
+            $flat[] = [
+                'blockName' => null,
+                'attrs'     => [],
+                'text'      => trim( wp_strip_all_tags( $block['innerHTML'] ) ),
+                'innerHTML' => $block['innerHTML'],
             ];
         }
 
@@ -589,14 +603,15 @@ function polly_scan_gutenberg_usages( $attachment_id ) {
     global $wpdb;
 
     $like_class = '%wp-image-' . (int) $attachment_id . '%';
-    $like_id    = '%"id":' . (int) $attachment_id . ',%';
+    $like_id    = '%"id":' . (int) $attachment_id . '%';
 
     $posts = $wpdb->get_results(
         $wpdb->prepare(
-            "SELECT ID, post_title, post_content FROM {$wpdb->posts}
-             WHERE post_status NOT IN ('trash', 'auto-draft')
-             AND post_type NOT IN ('revision', 'attachment')
-             AND (post_content LIKE %s OR post_content LIKE %s)",
+            "SELECT ID, post_title, post_content 
+            FROM {$wpdb->posts} 
+            WHERE post_status NOT IN ('trash', 'auto-draft', 'inherit') 
+            AND post_type NOT IN ('revision', 'attachment') 
+            AND (post_content LIKE %s OR post_content LIKE %s)",
             $like_class,
             $like_id
         )
@@ -604,28 +619,93 @@ function polly_scan_gutenberg_usages( $attachment_id ) {
 
     $usages = [];
 
-    foreach ( $posts as $post ) {
-        $flat       = polly_flatten_blocks( parse_blocks( $post->post_content ) );
-        $occurrence = 0;
+        foreach ( $posts as $post ) {
+        $blocks                = parse_blocks( $post->post_content );
+        $flat                  = polly_flatten_blocks( $blocks );
+        $gutenberg_occurrence  = 0;
+        $classic_occurrence    = 0;
 
         foreach ( $flat as $index => $block ) {
-            if ( 'core/image' !== $block['blockName'] ) {
-                continue;
-            }
-            if ( (int) ( $block['attrs']['id'] ?? 0 ) !== (int) $attachment_id ) {
+            if ( 'core/image' === $block['blockName'] ) {
+                $block_id = (int) ( $block['attrs']['id'] ?? 0 );
+                if ( ! $block_id && ! empty( $block['innerHTML'] ) && preg_match( '/wp-image-(\d+)/', $block['innerHTML'], $m ) ) {
+                    $block_id = (int) $m[1];
+                }
+
+                if ( $block_id !== (int) $attachment_id ) {
+                    continue;
+                }
+
+                $link_url = $block['attrs']['href'] ?? '';
+                if ( ! $link_url && ! empty( $block['innerHTML'] ) && preg_match( '/<a\s+[^>]*href=["\']([^"\']+)["\']/i', $block['innerHTML'], $lm ) ) {
+                    $link_url = $lm[1];
+                }
+                $dest_title = '';
+                if ( $link_url ) {
+                    $target_post_id = url_to_postid( $link_url );
+                    if ( $target_post_id ) {
+                        $dest_title = wp_specialchars_decode( get_the_title( $target_post_id ), ENT_QUOTES );
+                    }
+                }
+
+                $usages[] = [
+                    'post_id'          => $post->ID,
+                    'post_title'       => wp_specialchars_decode( get_the_title( $post->ID ) ?: $post->post_title, ENT_QUOTES ),
+                    'type'             => 'gutenberg',
+                    'instance_id'      => (string) $gutenberg_occurrence,
+                    'current_alt'      => $block['attrs']['alt'] ?? '',
+                    'paragraphsBefore' => polly_nearest_text( $flat, $index, -1 ),
+                    'paragraphsAfter'  => polly_nearest_text( $flat, $index, 1 ),
+                    'isFunctional'     => ! empty( $link_url ),
+                    'functionalRole'   => ! empty( $link_url ) ? 'link' : '',
+                    'destination'      => $link_url,
+                    'destinationTitle' => $dest_title,
+                ];
+                $gutenberg_occurrence++;
                 continue;
             }
 
-            $usages[] = [
-                'post_id'          => $post->ID,
-                'post_title'       => html_entity_decode( $post->post_title, ENT_QUOTES, 'UTF-8' ),
-                'type'             => 'gutenberg',
-                'instance_id'      => (string) $occurrence,
-                'current_alt'      => $block['attrs']['alt'] ?? '',
-                'paragraphsBefore' => polly_nearest_text( $flat, $index, -1 ),
-                'paragraphsAfter'  => polly_nearest_text( $flat, $index, 1 ),
-            ];
-            $occurrence++;
+            if ( null === $block['blockName'] && ! empty( $block['innerHTML'] )
+                && preg_match_all( '/<img\b[^>]*?\bwp-image-' . (int) $attachment_id . '\b[^>]*>/i', $block['innerHTML'], $img_matches, PREG_OFFSET_CAPTURE )
+            ) {
+                foreach ( $img_matches[0] as $match ) {
+                    list( $img_tag, $offset ) = $match;
+
+                    preg_match( '/alt=["\']([^"\']*)["\']/i', $img_tag, $alt_m );
+                    $current_alt = $alt_m[1] ?? '';
+
+                    preg_match( '/<a\s+[^>]*href=["\']([^"\']+)["\'][^>]*>[^<]*' . preg_quote( $img_tag, '/' ) . '/i', $block['innerHTML'], $link_m );
+                    $link_url = $link_m[1] ?? '';
+
+                    $dest_title = '';
+                    if ( $link_url ) {
+                        $target_post_id = url_to_postid( $link_url );
+                        if ( $target_post_id ) {
+                            $dest_title = wp_specialchars_decode( get_the_title( $target_post_id ), ENT_QUOTES );
+                        }
+                    }
+
+                    $before_text = trim( wp_strip_all_tags( substr( $block['innerHTML'], 0, $offset ) ) );
+                    $after_text  = trim( wp_strip_all_tags( substr( $block['innerHTML'], $offset + strlen( $img_tag ) ) ) );
+                    $before_text = strlen( $before_text ) > 400 ? '…' . substr( $before_text, -400 ) : $before_text;
+                    $after_text  = strlen( $after_text ) > 400 ? substr( $after_text, 0, 400 ) . '…' : $after_text;
+
+                    $usages[] = [
+                        'post_id'          => $post->ID,
+                        'post_title'       => wp_specialchars_decode( get_the_title( $post->ID ) ?: $post->post_title, ENT_QUOTES ),
+                        'type'             => 'classic',
+                        'instance_id'      => (string) $classic_occurrence,
+                        'current_alt'      => $current_alt,
+                        'paragraphsBefore' => '' !== $before_text ? $before_text : polly_nearest_text( $flat, $index, -1 ),
+                        'paragraphsAfter'  => '' !== $after_text ? $after_text : polly_nearest_text( $flat, $index, 1 ),
+                        'isFunctional'     => ! empty( $link_url ),
+                        'functionalRole'   => ! empty( $link_url ) ? 'link' : '',
+                        'destination'      => $link_url,
+                        'destinationTitle' => $dest_title,
+                    ];
+                    $classic_occurrence++;
+                }
+            }
         }
     }
 
@@ -676,17 +756,19 @@ function polly_flatten_elementor_elements( $elements ) {
 function polly_scan_elementor_usages( $attachment_id ) {
     global $wpdb;
 
-    $like_id = '%"id":' . (int) $attachment_id . '%';
+    $like_id    = '%"id":' . (int) $attachment_id . '%';
+    $like_class = '%wp-image-' . (int) $attachment_id . '%';
 
     $post_ids = $wpdb->get_col(
         $wpdb->prepare(
             "SELECT pm.post_id FROM {$wpdb->postmeta} pm
-             INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id
+             INNER JOIN {$wpdb->posts} p ON pm.post_id = p.ID
              WHERE pm.meta_key = '_elementor_data'
-             AND pm.meta_value LIKE %s
-             AND p.post_status NOT IN ( 'trash', 'auto-draft', 'inherit' )
-             AND p.post_type NOT IN ( 'revision', 'attachment' )",
-            $like_id
+             AND (pm.meta_value LIKE %s OR pm.meta_value LIKE %s)
+             AND p.post_status NOT IN ('trash', 'auto-draft', 'inherit')
+             AND p.post_type NOT IN ('revision', 'attachment')",
+            $like_id,
+            $like_class
         )
     );
 
@@ -703,26 +785,71 @@ function polly_scan_elementor_usages( $attachment_id ) {
         $occurrence = 0;
 
         foreach ( $flat as $index => $element ) {
-            if ( 'image' !== $element['widgetType'] ) {
+            $settings    = $element['settings'] ?? [];
+            $widget_type = $element['widgetType'] ?? '';
+
+            $is_image_widget = in_array( $widget_type, [ 'image', 'e-image', 'theme-site-logo' ], true )
+                && (int) ( $settings['image']['id'] ?? 0 ) === (int) $attachment_id;
+
+            $settings_str   = wp_json_encode( $settings );
+            $has_inline_img = (bool) preg_match( '/wp-image-' . (int) $attachment_id . '\b/', $settings_str );
+
+            if ( ! $is_image_widget && ! $has_inline_img ) {
                 continue;
             }
-            if ( (int) ( $element['settings']['image']['id'] ?? 0 ) !== (int) $attachment_id ) {
-                continue;
+
+            if ( $is_image_widget ) {
+                $current_alt = $settings['image']['alt'] ?? '';
+                $link_url    = $settings['link']['url'] ?? '';
+                $p_before    = polly_nearest_text( $flat, $index, -1 );
+                $p_after     = polly_nearest_text( $flat, $index, 1 );
+            } else {
+                $html = $settings['editor'] ?? ( $settings['html'] ?? '' );
+                $current_alt = '';
+                $link_url    = '';
+
+                if ( preg_match( '/<img\b[^>]*?\bwp-image-' . (int) $attachment_id . '\b[^>]*>/i', $html, $img_m ) ) {
+                    $img_tag = $img_m[0];
+                    if ( preg_match( '/alt=["\']([^"\']*)["\']/i', $img_tag, $alt_m ) ) {
+                        $current_alt = $alt_m[1];
+                    }
+                    if ( preg_match( '/<a\s+[^>]*href=["\']([^"\']+)["\'][^>]*>[^<]*' . preg_quote( $img_tag, '/' ) . '/i', $html, $link_m ) ) {
+                        $link_url = $link_m[1];
+                    }
+                }
+
+                $parts    = preg_split( '/<img\b[^>]*?\bwp-image-' . (int) $attachment_id . '\b[^>]*>/i', $html );
+                $p_before = ! empty( $parts[0] ) ? trim( wp_strip_all_tags( $parts[0] ) ) : '';
+                $p_after  = ! empty( $parts[1] ) ? trim( wp_strip_all_tags( $parts[1] ) ) : '';
+
+                if ( empty( $p_before ) ) $p_before = polly_nearest_text( $flat, $index, -1 );
+                if ( empty( $p_after ) )  $p_after  = polly_nearest_text( $flat, $index, 1 );
+            }
+
+            $dest_title = '';
+            if ( $link_url ) {
+                $target_post_id = url_to_postid( $link_url );
+                if ( $target_post_id ) {
+                    $dest_title = wp_specialchars_decode( get_the_title( $target_post_id ), ENT_QUOTES );
+                }
             }
 
             $usages[] = [
                 'post_id'          => $post_id,
-                'post_title'       => html_entity_decode( get_the_title( $post_id ), ENT_QUOTES, 'UTF-8' ),
+                'post_title'       => wp_specialchars_decode( get_the_title( $post_id ), ENT_QUOTES ),
                 'type'             => 'elementor',
                 'instance_id'      => (string) $occurrence,
-                'current_alt'      => $element['settings']['image']['alt'] ?? '',
-                'paragraphsBefore' => polly_nearest_text( $flat, $index, -1 ),
-                'paragraphsAfter'  => polly_nearest_text( $flat, $index, 1 ),
+                'current_alt'      => $current_alt,
+                'paragraphsBefore' => $p_before,
+                'paragraphsAfter'  => $p_after,
+                'isFunctional'     => ! empty( $link_url ),
+                'functionalRole'   => ! empty( $link_url ) ? 'link' : '',
+                'destination'      => $link_url,
+                'destinationTitle' => $dest_title,
             ];
             $occurrence++;
         }
     }
-
     return $usages;
 }
 
@@ -740,18 +867,16 @@ add_action( 'wp_ajax_polly_get_usages', function () {
     }
 
     $cache_key = 'polly_usages_' . $attachment_id;
-    $usages    = get_transient( $cache_key );
-
-    if ( false === $usages ) {
-        $usages = array_merge(
-            polly_scan_gutenberg_usages( $attachment_id ),
-            class_exists( '\Elementor\Plugin' ) ? polly_scan_elementor_usages( $attachment_id ) : []
-        );
-        set_transient( $cache_key, $usages, HOUR_IN_SECONDS );
-    }
+    delete_transient( $cache_key );
+    $usages = array_merge(
+        polly_scan_gutenberg_usages( $attachment_id ),
+        class_exists( '\Elementor\Plugin' ) ? polly_scan_elementor_usages( $attachment_id ) : []
+    );
+    set_transient( $cache_key, $usages, HOUR_IN_SECONDS );
 
     wp_send_json_success( [ 'usages' => $usages ] );
-} );
+    } 
+);
 
 // Invalidate every cached usage scan whenever a post is saved — cheap and simple for
 // Phase 1; a future pass could scope this to just the attachment IDs a given post
@@ -775,7 +900,12 @@ add_action( 'save_post', function ( $post_id ) {
  */
 function polly_set_gutenberg_block_alt( &$blocks, $attachment_id, $target_occurrence, $alt_text, &$counter ) {
     foreach ( $blocks as &$block ) {
-        if ( 'core/image' === $block['blockName'] && (int) ( $block['attrs']['id'] ?? 0 ) === $attachment_id ) {
+        $block_id = (int) ( $block['attrs']['id'] ?? 0 );
+        if ( ! $block_id && ! empty( $block['innerHTML'] ) && preg_match( '/wp-image-(\d+)/', $block['innerHTML'], $m ) ) {
+            $block_id = (int) $m[1];
+        }
+
+        if ( 'core/image' === $block['blockName'] && $block_id === $attachment_id ) {
             if ( $counter === $target_occurrence ) {
                 $block['attrs']['alt'] = $alt_text;
 
@@ -783,7 +913,7 @@ function polly_set_gutenberg_block_alt( &$blocks, $attachment_id, $target_occurr
                     $img_tag = $img_match[0];
                     $new_tag = preg_match( '/\salt="[^"]*"/', $img_tag )
                         ? preg_replace( '/\salt="[^"]*"/', ' alt="' . esc_attr( $alt_text ) . '"', $img_tag, 1 )
-                        : preg_replace( '/<img/', '<img alt="' . esc_attr( $alt_text ) . '"', $img_tag, 1 );
+                        : preg_replace( '/<img/', '<img alt="' . esc_attr( $alt_text ) . '" ', $img_tag, 1 );
 
                     $block['innerHTML'] = substr_replace( $block['innerHTML'], $new_tag, strpos( $block['innerHTML'], $img_tag ), strlen( $img_tag ) );
                     if ( isset( $block['innerContent'][0] ) ) {
@@ -806,13 +936,6 @@ function polly_set_gutenberg_block_alt( &$blocks, $attachment_id, $target_occurr
     return false;
 }
 
-/**
- * Update the alt attribute on the Nth occurrence of $attachment_id within a post's
- * Gutenberg blocks (occurrence defined the same way as polly_scan_gutenberg_usages),
- * then reassemble and save the post content.
- *
- * @return bool True on success, false if the target block couldn't be located.
- */
 function polly_save_gutenberg_instance_alt( $post_id, $attachment_id, $occurrence, $alt_text ) {
     $post = get_post( $post_id );
     if ( ! $post ) {
@@ -830,7 +953,71 @@ function polly_save_gutenberg_instance_alt( $post_id, $attachment_id, $occurrenc
 
     wp_update_post( [
         'ID'           => $post_id,
-        'post_content' => serialize_blocks( $blocks ),
+        'post_content' => wp_slash( serialize_blocks( $blocks ) ),
+    ] );
+
+    return true;
+}
+
+/**
+ * Update the alt attribute on the Nth occurrence of $attachment_id within a post's
+ * Gutenberg blocks (occurrence defined the same way as polly_scan_gutenberg_usages),
+ * then reassemble and save the post content.
+ *
+ * @return bool True on success, false if the target block couldn't be located.
+ */
+function polly_set_classic_segment_alt( &$blocks, $attachment_id, $target_occurrence, $alt_text, &$counter ) {
+    foreach ( $blocks as &$block ) {
+        if ( empty( $block['blockName'] ) && ! empty( $block['innerHTML'] ) ) {
+            if ( preg_match_all( '/<img\b[^>]*?\bwp-image-' . (int) $attachment_id . '\b[^>]*>/i', $block['innerHTML'], $matches, PREG_OFFSET_CAPTURE ) ) {
+                foreach ( $matches[0] as $match ) {
+                    list( $img_tag, $offset ) = $match;
+
+                    if ( $counter === $target_occurrence ) {
+                        $new_tag = preg_match( '/\salt="[^"]*"/', $img_tag )
+                            ? preg_replace( '/\salt="[^"]*"/', ' alt="' . esc_attr( $alt_text ) . '"', $img_tag, 1 )
+                            : preg_replace( '/<img/', '<img alt="' . esc_attr( $alt_text ) . '"', $img_tag, 1 );
+
+                        $block['innerHTML'] = substr_replace( $block['innerHTML'], $new_tag, $offset, strlen( $img_tag ) );
+                        if ( isset( $block['innerContent'][0] ) ) {
+                            $block['innerContent'][0] = $block['innerHTML'];
+                        }
+
+                        return true;
+                    }
+                    $counter++;
+                }
+            }
+        }
+
+        if ( ! empty( $block['innerBlocks'] ) ) {
+            if ( polly_set_classic_segment_alt( $block['innerBlocks'], $attachment_id, $target_occurrence, $alt_text, $counter ) ) {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+function polly_save_classic_instance_alt( $post_id, $attachment_id, $occurrence, $alt_text ) {
+    $post = get_post( $post_id );
+    if ( ! $post ) {
+        return false;
+    }
+
+    $blocks   = parse_blocks( $post->post_content );
+    $counter  = 0;
+    $alt_text = sanitize_text_field( $alt_text );
+    $found    = polly_set_classic_segment_alt( $blocks, (int) $attachment_id, (int) $occurrence, $alt_text, $counter );
+
+    if ( ! $found ) {
+        return false;
+    }
+
+    wp_update_post( [
+        'ID'           => $post_id,
+        'post_content' => wp_slash( serialize_blocks( $blocks ) ),
     ] );
 
     return true;
@@ -843,11 +1030,36 @@ function polly_save_gutenberg_instance_alt( $post_id, $attachment_id, $occurrenc
  */
 function polly_set_elementor_element_alt( &$elements, $attachment_id, $target_occurrence, $alt_text, &$counter ) {
     foreach ( $elements as &$element ) {
-        if ( 'image' === ( $element['widgetType'] ?? '' )
-            && (int) ( $element['settings']['image']['id'] ?? 0 ) === $attachment_id
-        ) {
+        $settings    = &$element['settings'];
+        $widget_type = $element['widgetType'] ?? '';
+
+        $is_image_widget = in_array( $widget_type, [ 'image', 'e-image', 'theme-site-logo' ], true )
+            && (int) ( $settings['image']['id'] ?? 0 ) === $attachment_id;
+
+        $settings_str   = wp_json_encode( $settings );
+        $has_inline_img = (bool) preg_match( '/wp-image-' . (int) $attachment_id . '\b/', $settings_str );
+
+        if ( $is_image_widget || $has_inline_img ) {
             if ( $counter === $target_occurrence ) {
-                $element['settings']['image']['alt'] = $alt_text;
+                if ( $is_image_widget ) {
+                    $settings['image']['alt'] = $alt_text;
+                } else {
+                    foreach ( [ 'editor', 'html' ] as $key ) {
+                        if ( ! empty( $settings[ $key ] ) && preg_match( '/wp-image-' . (int) $attachment_id . '\b/', $settings[ $key ] ) ) {
+                            $settings[ $key ] = preg_replace_callback(
+                                '/<img[^>]*wp-image-' . (int) $attachment_id . '[^>]*>/i',
+                                function ( $match ) use ( $alt_text ) {
+                                    $img_tag = $match[0];
+                                    return preg_match( '/\salt="[^"]*"/i', $img_tag )
+                                        ? preg_replace( '/\salt="[^"]*"/i', ' alt="' . esc_attr( $alt_text ) . '"', $img_tag, 1 )
+                                        : preg_replace( '/<img/i', '<img alt="' . esc_attr( $alt_text ) . '"', $img_tag, 1 );
+                                },
+                                $settings[ $key ],
+                                1
+                            );
+                        }
+                    }
+                }
                 return true;
             }
             $counter++;
@@ -886,7 +1098,7 @@ function polly_save_elementor_instance_alt( $post_id, $attachment_id, $occurrenc
         return false;
     }
 
-    update_post_meta( $post_id, '_elementor_data', wp_json_encode( $data ) );
+    update_post_meta( $post_id, '_elementor_data', wp_slash( wp_json_encode( $data ) ) );
 
     if ( class_exists( '\Elementor\Plugin' ) ) {
         \Elementor\Plugin::$instance->files_manager->clear_cache();
@@ -894,6 +1106,8 @@ function polly_save_elementor_instance_alt( $post_id, $attachment_id, $occurrenc
 
     return true;
 }
+
+
 
 add_action( 'wp_ajax_polly_save_instance_alt', function () {
     if ( ! check_ajax_referer( 'polly_nonce', 'nonce', false ) ) {
@@ -906,7 +1120,7 @@ add_action( 'wp_ajax_polly_save_instance_alt', function () {
     $occurrence    = absint( $_POST['instance_id'] ?? 0 );
     $alt_text      = sanitize_text_field( wp_unslash( $_POST['alt_text'] ?? '' ) );
 
-    if ( ! $post_id || ! $attachment_id || ! in_array( $type, [ 'gutenberg', 'elementor' ], true ) ) {
+    if ( ! $post_id || ! $attachment_id || ! in_array( $type, [ 'gutenberg', 'elementor', 'classic' ], true ) ) {
         wp_send_json_error( [ 'message' => 'Invalid instance save request.' ], 400 );
     }
 
@@ -917,9 +1131,13 @@ add_action( 'wp_ajax_polly_save_instance_alt', function () {
         wp_send_json_error( [ 'message' => 'Permission denied.' ], 403 );
     }
 
-    $saved = ( 'gutenberg' === $type )
-        ? polly_save_gutenberg_instance_alt( $post_id, $attachment_id, $occurrence, $alt_text )
-        : polly_save_elementor_instance_alt( $post_id, $attachment_id, $occurrence, $alt_text );
+    if ( 'gutenberg' === $type ) {
+        $saved = polly_save_gutenberg_instance_alt( $post_id, $attachment_id, $occurrence, $alt_text );
+    } elseif ( 'classic' === $type ) {
+        $saved = polly_save_classic_instance_alt( $post_id, $attachment_id, $occurrence, $alt_text );
+    } else {
+        $saved = polly_save_elementor_instance_alt( $post_id, $attachment_id, $occurrence, $alt_text );
+    }
 
     if ( ! $saved ) {
         wp_send_json_error( [ 'message' => 'Could not locate that image instance — it may have moved. Try refreshing.' ], 404 );
@@ -929,6 +1147,26 @@ add_action( 'wp_ajax_polly_save_instance_alt', function () {
 
     wp_send_json_success();
 } );
+
+add_filter( 'elementor/widget/render_content', function ( $content, $widget ) {
+    if ( 'image' !== $widget->get_name() ) {
+        return $content;
+    }
+
+    $image = $widget->get_settings( 'image' );
+    $alt   = is_array( $image ) ? trim( (string) ( $image['alt'] ?? '' ) ) : '';
+    if ( '' === $alt ) {
+        return $content;
+    }
+
+    $processor = new WP_HTML_Tag_Processor( $content );
+    if ( $processor->next_tag( 'img' ) ) {
+        $processor->set_attribute( 'alt', $alt );
+        return $processor->get_updated_html();
+    }
+
+    return $content;
+}, 10, 2 );
 
 // Display a helpful hint on the Media Library screen if users are on the grid view
 add_action( 'admin_notices', function () {

@@ -818,7 +818,7 @@ textarea[data-setting="alt"],
 }
 
 .polly-choice-tag.polly-tag-original {
-    color: #5a5959;
+    color: #666;
 }
 
 .polly-choice-tag.polly-tag-ai {
@@ -934,7 +934,7 @@ textarea[data-setting="alt"],
 .polly-settings-wrap {
     max-width: 850px;
 }
-.polly-welcome-panel {
+.polly-settings-wrap .polly-welcome-panel {
     padding: 20px;
     margin-top: 20px;
     background: #fff;

@@ -1,2 +1,11 @@
 *.zip
 svn-repo/.svn/
+
+# macOS & SVN metadata
+.DS_Store
+**/.DS_Store
+.svn/
+**/.svn/
+
+# SVN release snapshots (use `git tag` for Git releases instead)
+svn-repo/tags/

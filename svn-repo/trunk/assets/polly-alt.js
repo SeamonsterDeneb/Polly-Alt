@@ -1,5 +1,5 @@
 /**
- * Polly Alt AI - Logic v1.2.0
+ * Polly Alt AI - Logic v1.6.0
 **/
 (function () {
 
@@ -70,28 +70,53 @@
         return item;
     }
 
-    function buildPageContextBox(pageContext) {
-        if (!pageContext || (!pageContext.paragraphsBefore && !pageContext.paragraphsAfter)) return null;
+    function buildPageContextBox(pageContext, phase = 'setup') {
+        if (!pageContext) return null;
+        const hasParagraphs = pageContext.paragraphsBefore || pageContext.paragraphsAfter;
+        if (!hasParagraphs && !pageContext.isFunctional) return null;
 
         const box = document.createElement('div');
         box.className = 'polly-page-context';
 
-        const label = document.createElement('div');
-        label.className = 'polly-page-context-label';
-        label.textContent = '🦜 Page context:';
-        box.appendChild(label);
+        if (pageContext.isFunctional) {
+            const funcNotice = document.createElement('div');
+            funcNotice.className = 'polly-functional-context-notice';
+            const roleLabel = pageContext.functionalRole === 'button' ? 'Action Button' : 'Link Destination';
+            const destLabel = pageContext.destinationTitle 
+                ? `${pageContext.destinationTitle} (${pageContext.destination})` 
+                : (pageContext.destination || 'Interactive Target');
+            let verbPhrase = 'Polly will come up with';
+            if (phase === 'generating') {
+                verbPhrase = 'Polly is coming up with';
+            } else if (phase === 'presented') {
+                verbPhrase = 'Polly came up with';
+            }
 
-        if (pageContext.paragraphsBefore) box.appendChild(buildPageContextItem('Before', pageContext.paragraphsBefore));
-        if (pageContext.paragraphsAfter) box.appendChild(buildPageContextItem('After', pageContext.paragraphsAfter));
+            funcNotice.innerHTML = `
+                <div class="polly-functional-badge">🔗 ${roleLabel}</div>
+                <div class="polly-functional-text">This image functions as a ${escapeHtml(pageContext.functionalRole || 'link')}. ${verbPhrase} concise alt text for <strong>${escapeHtml(destLabel)}</strong> without filler words like &ldquo;link&rdquo; or &ldquo;go to&rdquo;.</div>
+            `;
+            box.appendChild(funcNotice);
+        }
+
+        if (hasParagraphs) {
+            const label = document.createElement('div');
+            label.className = 'polly-page-context-label';
+            label.textContent = '🦜 Page context:';
+            box.appendChild(label);
+
+            if (pageContext.paragraphsBefore) box.appendChild(buildPageContextItem('Before', pageContext.paragraphsBefore));
+            if (pageContext.paragraphsAfter) box.appendChild(buildPageContextItem('After', pageContext.paragraphsAfter));
+        }
 
         return box;
     }
 
-    function renderPageContext(pageContext, anchorEl, position = 'afterend') {
+    function renderPageContext(pageContext, anchorEl, position = 'afterend', phase = 'setup') {
         const existing = anchorEl.parentNode?.querySelector('.polly-page-context');
         if (existing) existing.remove();
 
-        const box = buildPageContextBox(pageContext);
+        const box = buildPageContextBox(pageContext, phase);
         if (box) anchorEl.insertAdjacentElement(position, box);
     }
     /**
@@ -425,6 +450,7 @@
     // Stop uploading new files if alt text not given to previously uploaded ones, unless explicitly state they want to
     let uploadGuardSuppressed = false;
     let insertGuardSuppressed = false;
+    let suppressBlockLeaveCheck = false;
     function syncUploadGuard() {
         if (uploadGuardSuppressed) return;
         const uploadBtn = document.querySelector(
@@ -457,7 +483,9 @@
             );
             const decoCheck = item.querySelector('.polly-decorative-check');
 
-            if (textarea && !textarea.value.trim() && (!decoCheck || !decoCheck.checked)) {
+            if (textarea && textarea.dataset.pollyInstanceSaved === 'true') {
+                textarea.classList.remove('missing-alt');
+            } else if (textarea && !textarea.value.trim() && (!decoCheck || !decoCheck.checked)) {
                 missing.push(textarea);
                 textarea.classList.add('missing-alt');
             } else if (textarea) {
@@ -510,6 +538,8 @@
             if (document.getElementById('polly-enforcement-overlay')) return;
 
         const noun = missingCount === 1 ? 'image is' : 'images are';
+        const squawks = ['Just a moment, Captain!', 'Blimey!', 'Blargh!', 'Hold fast, Captain!'];
+        const randomSquawk = squawks[Math.floor(Math.random() * squawks.length)];
 
         const overlay = document.createElement('div');
         overlay.id = 'polly-enforcement-overlay';
@@ -523,7 +553,7 @@
         modal.setAttribute('aria-labelledby', 'polly-alert-heading');
         modal.innerHTML = `
             <div class="polly-modal-header">
-                <h3 id="polly-alert-heading">🦜 Just a moment, Captain!</h3>
+                <h3 id="polly-alert-heading">🦜 ${randomSquawk}</h3>
             </div>
             <div class="polly-modal-body">
                 <p class="polly-enforcement-alert-text">
@@ -717,11 +747,34 @@
     }
 
     initDropNotification();
+    function syncClassicEditorAlt(field, altText, attachmentId = null) {
+        if (!field) return;
+
+        // Notify Backbone's wp.media.view.ImageDetails (which listens to 'change', not 'input')
+        field.dispatchEvent(new Event('change', { bubbles: true }));
+
+        const activeEd = window.tinymce?.activeEditor || window.tinymce?.EditorManager?.activeEditor;
+        const selectedNode = activeEd?.selection?.getNode?.();
+        if (!selectedNode) return;
+
+        const imgEl = selectedNode.tagName === 'IMG' ? selectedNode : selectedNode.querySelector?.('img');
+        if (!imgEl) return;
+
+        const id = attachmentId || resolveAttachmentId(field);
+        const matchesId = !id || (imgEl.className || '').includes(`wp-image-${id}`);
+
+        if (matchesId) {
+            activeEd.dom.setAttrib(imgEl, 'alt', altText);
+            activeEd.nodeChanged();
+            activeEd.setDirty(true);
+        }
+    }
+
     // -------------------------------------------------------------------------
     // AJAX save
     // -------------------------------------------------------------------------
 
-    async function saveAltText(id, text, isDecorative = false) {
+    async function saveAltText(id, text, isDecorative = false, onlyIfEmpty = false) {
         if (!id) return;
         const formData = new FormData();
         formData.append('action', 'polly_save_alt');
@@ -729,6 +782,7 @@
         formData.append('alt_text', text);
         formData.append('is_decorative', isDecorative ? 1 : 0);
         formData.append('remove_title', config.removeTitle ? 1 : 0);
+        formData.append('only_if_empty', onlyIfEmpty ? 1 : 0);
         formData.append('nonce', config.nonce);
 
         try {
@@ -774,9 +828,12 @@
         // has selected. WordPress tags inserted images with a "wp-image-NNN"
         // class, where NNN is the real attachment ID — far more reliable
         // here than anything in the Image Details dialog's own DOM.
-        const selectedNode = window.tinymce?.activeEditor?.selection?.getNode?.();
-        if (selectedNode?.tagName === 'IMG') {
-            const m = selectedNode.className.match(/wp-image-(\d+)/);
+        const activeEd = window.tinymce?.activeEditor || window.tinymce?.EditorManager?.activeEditor;
+        const selectedNode = activeEd?.selection?.getNode?.();
+        if (selectedNode) {
+            const imgEl = selectedNode.tagName === 'IMG' ? selectedNode : selectedNode.querySelector?.('img');
+            const imgClass = imgEl ? imgEl.className : (selectedNode.className || '');
+            const m = imgClass.match(/wp-image-(\d+)/) || (selectedNode.outerHTML || '').match(/wp-image-(\d+)/);
             if (m) id = m[1];
         }
 
@@ -846,6 +903,10 @@
 
             row.dataset.pollyInjected = 'true';
 
+            if (window.wp?.media?.attachment && wp.media.attachment(attachmentId).get('type') && wp.media.attachment(attachmentId).get('type') !== 'image') return;
+            const imgEl = row.querySelector('.pinkynail, .thumbnail img, img');
+            if (imgEl?.src?.includes('/wp-includes/images/media/')) return;
+
             const details = row.querySelector('.attachment-details');
             if (!details) return;
 
@@ -883,7 +944,7 @@
 
     function initPolly() {
         const allAltFields = document.querySelectorAll(
-            '#attachment-details-alt-text, .polly-list-alt-field, [data-setting="alt"] textarea, .components-textarea-control__input, #attachment_alt, .image-details input#alt, .image-details textarea'
+            '#attachment-details-alt-text, .polly-list-alt-field, [data-setting="alt"] textarea, [data-setting="alt"] input, .components-textarea-control__input, #attachment_alt, .image-details input, .image-details textarea'
         );
 
         allAltFields.forEach(field => {
@@ -916,6 +977,10 @@
             });
 
             field.addEventListener('blur', () => {
+                if (field.dataset.pollySkipNextBlurSave === 'true') {
+                    delete field.dataset.pollySkipNextBlurSave;
+                    return;
+                }
                 const id = resolveAttachmentId(field);
                 if (id) {
                     saveAltText(id, field.value);
@@ -1072,9 +1137,25 @@
         } else if (isElementorEditor()) {
             try {
                 mediaModalPageContext = getElementorPageContext();
+                if (!mediaModalPageContext.paragraphsBefore && !mediaModalPageContext.paragraphsAfter) {
+                    const tceContext = getTinyMCEPageContext();
+                    if (tceContext.paragraphsBefore || tceContext.paragraphsAfter || tceContext.isFunctional) {
+                        mediaModalPageContext = tceContext;
+                    }
+                }
                 renderPageContext(mediaModalPageContext, pollyHeaderEl, 'beforebegin');
             } catch (e) {
                 console.warn('🦜 POLLY: Could not build Elementor page context for media modal:', e);
+            }
+        } else {
+            try {
+                const tceContext = getTinyMCEPageContext();
+                if (tceContext.paragraphsBefore || tceContext.paragraphsAfter || tceContext.isFunctional) {
+                    mediaModalPageContext = tceContext;
+                }
+                renderPageContext(mediaModalPageContext, pollyHeaderEl, 'beforebegin');
+            } catch (e) {
+                console.warn('🦜 POLLY: Could not build TinyMCE page context:', e);
             }
         }
 
@@ -1087,6 +1168,7 @@
                 field.placeholder = 'Purely decorative elements don\'t need alternative text.';
                 btn.style.display = 'none';
                 updateCharCounter(field);
+                syncClassicEditorAlt(field, '', id);
                 if (id) saveAltText(id, '', true);
             } else {
                 field.disabled = false;
@@ -1095,6 +1177,7 @@
                 if (!field.value.trim()) {
                     field.classList.add('missing-alt');
                 }
+                syncClassicEditorAlt(field, field.value, id);
                 if (id) saveAltText(id, field.value, false);
             }
             field.dispatchEvent(new Event('input', { bubbles: true }));
@@ -1162,6 +1245,7 @@
         }
 
         const original = field.value.trim();
+        field.dataset.pollyOriginalAlt = original;
 
         // 1. If in Media Library and no active editor context was passed, discover
         // usages on the server — but don't pick one yet. That happens after the
@@ -1169,7 +1253,7 @@
         let selectedUsageTarget = null;
         let availableUsages = [];
 
-        if (!pageContext && attachmentId) {
+        if (isUploadScreen() && !pageContext && attachmentId) {
             try {
                 const usagesForm = new FormData();
                 usagesForm.append('action', 'polly_get_usages');
@@ -1243,6 +1327,10 @@
             selectedUsageTarget = await promptForUsageInstance(highResSrc, availableUsages, btn);
             if (selectedUsageTarget) {
                 activeContext = {
+                    isFunctional: !!selectedUsageTarget.isFunctional,
+                    functionalRole: selectedUsageTarget.functionalRole || '',
+                    destination: selectedUsageTarget.destination || '',
+                    destinationTitle: selectedUsageTarget.destinationTitle || '',
                     paragraphsBefore: selectedUsageTarget.paragraphsBefore || '',
                     paragraphsAfter: selectedUsageTarget.paragraphsAfter || ''
                 };
@@ -1250,6 +1338,10 @@
         } else if (!activeContext && availableUsages.length === 1) {
             selectedUsageTarget = availableUsages[0];
             activeContext = {
+                isFunctional: !!selectedUsageTarget.isFunctional,
+                functionalRole: selectedUsageTarget.functionalRole || '',
+                destination: selectedUsageTarget.destination || '',
+                destinationTitle: selectedUsageTarget.destinationTitle || '',
                 paragraphsBefore: selectedUsageTarget.paragraphsBefore || '',
                 paragraphsAfter: selectedUsageTarget.paragraphsAfter || ''
             };
@@ -1269,32 +1361,54 @@
                 `\nUse this surrounding text to decide which visible details matter most. ` +
                 `Don't just restate a fact the text already gives (a name, a place, a number) — ` +
                 `but let it steer which visual elements you foreground. ` +
-                `At least one variation should make the connection between what's visible and what the surrounding text is about clearly obvious, not just implied.\n\n`;
+                `At least the first variation should connect what's visible in the image and what the surrounding text is about.\n\n`;
         }
 
-        const prompt =
-            `You are an accessibility expert writing alt text for a web image. ` +
-            `Generate exactly ${config.choiceCount} distinct alt text variations following these rules:\n\n` +
-            `RULES:\n` +
-            `- Each alt text should be as close to 125 characters as possible without going over\n` +
-            `- Do NOT begin with "image of", "photo of", "picture of", or similar\n` +
-            `- Write in plain language, present tense, active voice\n` +
-            `- Include only what is visible — no interpretation or assumptions\n\n` +
-            contextBlock +
-            `VARIATIONS:\n` +
-            `Each variation must foreground a DIFFERENT visible subject or element from the image as its opening focus — ` +
-            `the thing named first in the alt text should differ across all variations. ` +
-            `For example, if the image shows a harvester in a coffee field, one variation might open with the harvester, ` +
-            `another with the rows of coffee trees, another with the wider farm scene. ` +
-            `Choose the ${config.choiceCount} most distinct and interesting visual elements as your focal points.\n\n` +
-            `Return ONLY a valid JSON array of objects with these exact keys:\n` +
-            `- "alt": the alt text string (100-125 characters, verified)\n` +
-            `- "focus": a short noun phrase naming the visual element foregrounded in this variation (e.g. "orange coffee harvester", "rows of green coffee trees", "hillside coffee farm")\n` +
-            `- "explanation": one sentence explaining why a screen reader user might find this framing useful` +
-            (activeContext && (activeContext.paragraphsBefore || activeContext.paragraphsAfter)
-                ? ` — for at least one variation, explicitly name how this framing connects to the surrounding page text\n\n`
-                : `\n\n`) +
-            `Do not include any text outside the JSON array.`;
+        let prompt = '';
+        if (activeContext?.isFunctional) {
+            const role = activeContext.functionalRole || 'link';
+            const dest = activeContext.destinationTitle 
+                ? `"${activeContext.destinationTitle}" (URL: ${activeContext.destination})` 
+                : (activeContext.destination ? `URL/Action: "${activeContext.destination}"` : 'the linked destination/action');
+
+            prompt =
+                `You are an accessibility and WCAG expert writing functional alternative text for an image that acts as a ${role}.\n\n` +
+                `FUNCTIONAL IMAGE CONTEXT:\n` +
+                `- Role: ${role}\n` +
+                `- Target/Destination: ${dest}\n` +
+                (contextBlock ? contextBlock : '') +
+                `Generate exactly ${config.choiceCount} concise alt text options following these strict rules:\n\n` +
+                `RULES:\n` +
+                `- Stating the destination or initiated action is mandatory. Describe WHERE the link goes or WHAT the button does, NOT what the image looks like.\n` +
+                `- NEVER start with or include words like "link to", "go to", "open", "click here", "image of", or "graphic of". Screen readers announce the link/button role automatically.\n` +
+                `- Keep each option concise (under 125 characters), ideally 2 to 6 words (e.g. "Contact Support", "2026 Annual Report PDF", "Acme Home").\n` +
+                `- Return valid JSON array of objects with exact keys:\n` +
+                `  - "alt": (string) Concise destination/action name under 125 characters.\n` +
+                `  - "focus": (string) "Link Destination" or "Button Action".\n` +
+                `  - "explanation": (string) Brief educational explanation of why this conveys the link target without redundant filler words.\n\n` +
+                `Return ONLY the JSON array.`;
+        } else {
+            prompt =
+                `You are an accessibility expert writing alt text for a web image. ` +
+                `Generate exactly ${config.choiceCount} distinct alt text variations following these rules:\n\n` +
+                `RULES:\n` +
+                `- Each alt text must be between 100 and 125 characters.\n` +
+                `- Do NOT begin with "image of", "photo of", "picture of", or similar.\n` +
+                `- Write in plain language, present tense, active voice.\n` +
+                `- STRICTLY VISUAL: Describe only what is physically visible in the image. Do NOT include narrative commentary, ` +
+                `metaphorical interpretations, or explain how the image relates to the page text within the "alt" field itself.\n` +
+                `- If the image relates to the surrounding text, that connection belongs ONLY in the "explanation" field.\n\n` +
+                contextBlock +
+                `VARIATIONS:\n` +
+                `Foreground a DIFFERENT visual element in each variation as the opening focus.\n\n` +
+                `Return ONLY a valid JSON array of objects with these exact keys:\n` +
+                `- "alt": (string) 100-125 characters. Purely visual description.\n` +
+                `- "focus": (string) Short noun phrase naming the foregrounded element.\n` +
+                `- "explanation": (string) One sentence explaining why this framing provides useful context, ` +
+                `explicitly stating how this visual element supports the surrounding page text.\n\n` +
+                `Do not include any text outside the JSON array.`;
+        }
+
 
         try {
             let imageData;
@@ -1350,13 +1464,28 @@
                     instanceForm.append('type', selectedUsageTarget.type);
                     instanceForm.append('instance_id', selectedUsageTarget.instance_id);
                     instanceForm.append('alt_text', selectedText);
-                    fetch(config.ajaxUrl, { method: 'POST', body: instanceForm });
+                    fetch(config.ajaxUrl, { method: 'POST', body: instanceForm })
+                        .then(r => r.json())
+                        .then(r => {
+                            if (!r.success) {
+                                console.error('🦜 POLLY: Instance save failed:', r.data?.message);
+                                alert(`🦜 Saved the general alt text, but couldn't save it to this specific spot on the page: ${r.data?.message || 'unknown error'}`);
+                            }
+                        })
+                        .catch(err => console.error('🦜 POLLY: Instance save request failed:', err));
                 }
 
-                if (attachmentId) saveAltText(attachmentId, selectedText);
+                if (attachmentId) saveAltText(attachmentId, selectedText, false, !!selectedUsageTarget);
+                if (selectedUsageTarget) field.dataset.pollyInstanceSaved = 'true';
+                if (selectedUsageTarget) {
+                    field.value = field.dataset.pollyOriginalAlt || '';
+                    field.dispatchEvent(new Event('input', { bubbles: true }));
+                    if (window.wp?.media?.attachment) {
+                        wp.media.attachment(attachmentId).set('alt', field.dataset.pollyOriginalAlt || '');
+                    }
+                }
                 updateCharCounter(field);
                 updateButtonLabel(field);
-
 
                 if (config.removeTitle) {
                     const container = field.closest(
@@ -1391,7 +1520,7 @@
                 alert(errorMsg);
                 setTimeout(() => btn.focus({ focusVisible: true }), 50);
             } else {
-                modalCtl.showError(errorMsg, () => triggerGeneration(field, attachmentId));
+                modalCtl.showError(errorMsg, () => triggerGeneration(field, attachmentId), field, attachmentId, selectedUsageTarget);
             }
         } finally {
             btn.textContent = originalLabel;
@@ -1478,17 +1607,15 @@
 
             addOption('Global Default (no specific page context)', null);
             usages.forEach((usage) => {
-                const typeLabel = usage.type === 'elementor' ? 'Elementor Widget' : 'Gutenberg Block';
-                addOption(`${usage.post_title} — ${typeLabel}`, usage);
+                const typeLabel = usage.type === 'elementor' ? 'Elementor Widget' : (usage.type === 'classic' ? 'Classic Content' : 'Gutenberg Block');
+                const altPreview = usage.current_alt
+                    ? `"${usage.current_alt.length > 40 ? usage.current_alt.slice(0, 40) + '…' : usage.current_alt}"`
+                    : 'no alt set';
+                const roleTag = usage.isFunctional ? '🔗 Functional' : '🖼 Visual only';
+                addOption(`${usage.post_title} — ${typeLabel} [${roleTag}] (currently: ${altPreview})`, usage);
             });
 
-            select.onchange = () => {
-                selected = select.value === 'global'
-                    ? null
-                    : usages.find(u => `${u.type}-${u.post_id}-${u.instance_id}` === select.value) || null;
-            };
-
-            const trigger = triggerBtn || document.activeElement;
+                        const trigger = triggerBtn || document.activeElement;
             function finish(result) {
                 overlay.remove();
                 modal.remove();
@@ -1498,7 +1625,13 @@
 
             overlay.onclick = () => finish(null);
             modal.addEventListener('polly-close', () => finish(null));
-            body.querySelector('#polly-usage-continue-btn').onclick = () => finish(selected);
+            body.querySelector('#polly-usage-continue-btn').onclick = () => {
+                const val = select.value;
+                const chosen = val === 'global'
+                    ? null
+                    : usages.find(u => `${u.type}-${u.post_id}-${u.instance_id}` === val) || null;
+                finish(chosen);
+            };
 
             document.body.appendChild(overlay);
             document.body.appendChild(modal);
@@ -1530,7 +1663,7 @@
             </div>
         `;
 
-        const generatingContextBox = buildPageContextBox(pageContext);
+        const generatingContextBox = buildPageContextBox(pageContext, 'generating');
         if (generatingContextBox) body.insertBefore(generatingContextBox, body.firstChild);
 
         const tipText = body.querySelector('.polly-tip-text');
@@ -1575,11 +1708,14 @@
             const remaining = checkCompliance();
             if (remaining.length === 0) {
                 headerEl.textContent = '🦜 All Done!';
+                const doneMessage = isElementorEditor()
+                    ? 'Alt text queued up. All images on this page will have alt text when you publish or update this page. Note: click into another element to enable the Publish button, then publish.'
+                    : 'Alt text applied! All images on this page now have descriptions.';
                 modal.querySelector('.polly-modal-next-btn')?.remove();
                 body.innerHTML = `
                     <div style="text-align:center; padding:20px 10px;">
                         <p style="font-size:16px; font-weight:600; color:#1e8e3e; margin-bottom:15px;">
-                            ✅ Alt text applied! All images on this page now have descriptions.
+                            ✅ ${doneMessage}
                         </p>
                         <button type="button" id="polly-done-close-btn" class="button button-primary polly-footer-btn" style="min-width:140px;">Close</button>
                     </div>
@@ -1650,24 +1786,93 @@
 
             isDismissed: () => dismissed,
 
-            showError(message, onRetry) {
+            showError(message, onRetry, field = null, attachmentId = null, selectedUsageTarget = null) {
                 if (dismissed) return;
                 clearInterval(tipInterval);
-                headerEl.textContent = '🦜 Squawk! Something went sideways.';
-                modal.setAttribute('aria-label', 'Alt Text Generation Error');
+                headerEl.textContent = '🦜 Squawk! AI is busy or unavailable — Add alt text manually, or retry';
+                modal.setAttribute('aria-label', 'Alt Text Generation Error & Manual Entry');
+
+                const initialValue = field ? field.value : '';
+                const tipsList = ALT_TEXT_TIPS.map(tip => `<li style="margin-bottom:6px;">${escapeHtml(tip)}</li>`).join('');
+
                 body.innerHTML = `
-                    <p style="font-size:15px; line-height:1.6;">${message.replace(/\n/g, '<br>')}</p>
-                    <div class="polly-modal-btn-row" style="display:flex; gap:10px; margin-top:20px;">
-                        <button type="button" id="polly-error-retry-btn" class="button button-primary" style="flex:1; height:50px;">Try Again</button>
-                        <button type="button" id="polly-error-close-btn" class="button" style="flex:1; height:50px; color:#666;">Close</button>
+                    <p style="font-size:14px; line-height:1.5; color:#d63638; margin-bottom:15px;">
+                        ${message.replace(/\n/g, '<br>')}
+                    </p>
+                    <div style="margin-bottom:18px;">
+                        <label for="polly-manual-alt-input" style="display:block; font-weight:600; font-size:13px; margin-bottom:6px; color:#2c3338;">
+                            Write your alt text here:
+                        </label>
+                        <textarea id="polly-manual-alt-input" class="polly-choice-textarea" style="width:100%; min-height:80px; margin:0 0 6px 0;" placeholder="Describe what you see in the image context...">${escapeHtml(initialValue)}</textarea>
+                        <div id="polly-manual-char-counter" class="polly-choice-char-count ${initialValue.length > 125 ? 'over-limit' : ''}" style="font-size:11px; font-weight:600;">${initialValue.length} characters${initialValue.length > 125 ? ' — Try to keep the alt to 125 characters or below.' : ''}</div>
+                    </div>
+                    <div class="polly-modal-btn-row" style="display:flex; gap:10px; margin-bottom:20px;">
+                        <button type="button" id="polly-manual-apply-btn" class="button button-primary" style="flex:1; height:42px; font-weight:600;">Apply Alt Text</button>
+                        <button type="button" id="polly-error-retry-btn" class="button" style="flex:1; height:42px;">Retry Generation</button>
+                        <button type="button" id="polly-error-close-btn" class="button" style="height:42px; color:#666;">Close</button>
+                    </div>
+                    <div style="padding:14px; background:#f0f6fb; border-left:4px solid #2271b1; border-radius:6px;">
+                        <strong style="display:block; margin-bottom:8px; font-size:13px; color:#1d2327;">💡 Suggestions for writing effective alt text:</strong>
+                        <ul style="margin:0; padding-left:18px; font-size:12px; line-height:1.5; color:#3c434a;">
+                            ${tipsList}
+                        </ul>
                     </div>
                 `;
+
+                const errorContextBox = buildPageContextBox(pageContext, 'setup');
+                if (errorContextBox) body.insertBefore(errorContextBox, body.firstChild);
+
+                const textarea = body.querySelector('#polly-manual-alt-input');
+                const counter = body.querySelector('#polly-manual-char-counter');
+
+                if (textarea && counter) {
+                    textarea.addEventListener('input', () => {
+                        const len = textarea.value.length;
+                        const isOver = len > 125;
+                        counter.textContent = `${len} characters${isOver ? ' — Try to keep the alt to 125 characters or below.' : ''}`;
+                        counter.classList.toggle('over-limit', isOver);
+                    });
+                }
+
+                body.querySelector('#polly-manual-apply-btn').onclick = () => {
+                    const userAlt = textarea ? textarea.value.trim() : '';
+                    if (field) {
+                        field.value = userAlt;
+                        field.classList.remove('missing-alt');
+                        updateCharCounter(field);
+                        updateButtonLabel(field);
+                        field.dispatchEvent(new Event('input', { bubbles: true }));
+                        syncClassicEditorAlt(field, userAlt, attachmentId);
+                    }
+                    if (selectedUsageTarget) {
+                        const instanceForm = new FormData();
+                        instanceForm.append('action', 'polly_save_instance_alt');
+                        instanceForm.append('nonce', config.nonce);
+                        instanceForm.append('post_id', selectedUsageTarget.post_id);
+                        instanceForm.append('attachment_id', attachmentId);
+                        instanceForm.append('type', selectedUsageTarget.type);
+                        instanceForm.append('instance_id', selectedUsageTarget.instance_id);
+                        instanceForm.append('alt_text', userAlt);
+                        fetch(config.ajaxUrl, { method: 'POST', body: instanceForm }).catch(err => console.error('🦜 POLLY: Instance save error:', err));
+                    } 
+                    if (attachmentId) saveAltText(attachmentId, userAlt, false, !!selectedUsageTarget);
+                    if (selectedUsageTarget) {
+                        field.value = field.dataset.pollyOriginalAlt || '';
+                        field.dispatchEvent(new Event('input', { bubbles: true }));
+                    if (window.wp?.media?.attachment) {
+                        wp.media.attachment(attachmentId).set('alt', field.dataset.pollyOriginalAlt || '');
+                    }
+                }
+                    advanceToNextMissing(userAlt);
+                };
+
                 body.querySelector('#polly-error-close-btn').onclick = dismiss;
                 body.querySelector('#polly-error-retry-btn').onclick = () => {
                     dismiss();
                     if (onRetry) onRetry();
                 };
-                body.querySelector('#polly-error-retry-btn').focus({ focusVisible: true });
+
+                if (textarea) textarea.focus();
             },
 
             populate(choices, field, original, onSelect) {
@@ -1677,12 +1882,17 @@
                 modal.setAttribute('aria-label', 'Choose Alt Text');
                 body.innerHTML = '';
 
-                const contextBox = buildPageContextBox(pageContext);
+                const contextBox = buildPageContextBox(pageContext, 'presented');
                 if (contextBox) body.appendChild(contextBox);
 
                 const options = [];
                 if (original) options.push({ alt: original, label: 'ORIGINAL', explanation: 'Your current text.' });
-                choices.forEach(c => options.push({ ...c, label: 'AI OPTION' }));
+                choices.forEach(c => options.push({ 
+                    ...c, 
+                    label: pageContext?.isFunctional ? 'DESTINATION' : 'AI OPTION',
+                    isFunctional: !!pageContext?.isFunctional
+                }));
+
 
                 options.forEach(opt => {
                     const item = document.createElement('div');
@@ -1802,6 +2012,7 @@
                         updateCharCounter(field);
                         updateButtonLabel(field);
                         field.dispatchEvent(new Event('input', { bubbles: true }));
+                        syncClassicEditorAlt(field, finalVal);
                         if (onSelect) onSelect(finalVal);
 
                         advanceToNextMissing(finalVal);
@@ -1880,12 +2091,73 @@
         };
     }
 
+    function getTinyMCEPageContext() {
+        const context = { isFunctional: false, functionalRole: '', destination: '', destinationTitle: '', paragraphsBefore: '', paragraphsAfter: '' };
+        const activeEd = window.tinymce?.activeEditor || window.tinymce?.EditorManager?.activeEditor;
+        if (!activeEd) return context;
+
+        try {
+            const node = activeEd.selection?.getNode?.();
+            if (!node) return context;
+
+            const imgEl = node.tagName === 'IMG' ? node : node.querySelector?.('img');
+            const linkParent = (imgEl || node).closest?.('a');
+            if (linkParent) {
+                context.isFunctional = true;
+                context.functionalRole = 'link';
+                context.destination = linkParent.getAttribute('href') || '';
+            }
+
+            const body = activeEd.getBody?.();
+            if (body) {
+                const allNodes = Array.from(body.querySelectorAll('p, h1, h2, h3, h4, h5, h6, li, blockquote'));
+                const target = imgEl || node;
+                let pBefore = '', pAfter = '';
+                allNodes.forEach(el => {
+                    const txt = (el.innerText || el.textContent || '').trim();
+                    if (txt.length <= 15) return;
+                    const pos = el.compareDocumentPosition(target);
+                    if (pos & Node.DOCUMENT_POSITION_FOLLOWING) pBefore = txt;
+                    else if ((pos & Node.DOCUMENT_POSITION_PRECEDING) && !pAfter) pAfter = txt;
+                });
+                context.paragraphsBefore = pBefore;
+                context.paragraphsAfter = pAfter;
+            }
+        } catch (e) {
+            console.warn('🦜 POLLY: Error building TinyMCE page context:', e);
+        }
+        return context;
+    }
+
     // Walks sibling blocks (via the block data model, not the DOM) to find
     // preceding/following paragraph-like text — the Gutenberg equivalent of
     // the Chrome extension's DOM-based extractImageContext().
     function getGutenbergPageContext(block) {
-        const context = { isFunctional: false, functionalRole: '', destination: '', paragraphsBefore: '', paragraphsAfter: '' };
+        const context = { isFunctional: false, functionalRole: '', destination: '', destinationTitle: '', paragraphsBefore: '', paragraphsAfter: '' };
         if (!block || !window.wp?.data) return context;
+
+        // 1. Direct link attribute detection
+        if (block.attributes?.href && block.attributes.href.trim() !== '') {
+            context.isFunctional = true;
+            context.functionalRole = 'link';
+            context.destination = block.attributes.href;
+        }
+
+        // 2. DOM anchor/button wrapper inspection
+        if (!context.isFunctional && block.clientId) {
+            const blockDOM = document.getElementById(`block-${block.clientId}`);
+            const linkParent = blockDOM?.querySelector('a') || blockDOM?.closest('a');
+            const buttonParent = blockDOM?.querySelector('button') || blockDOM?.closest('button');
+            if (linkParent) {
+                context.isFunctional = true;
+                context.functionalRole = 'link';
+                context.destination = linkParent.getAttribute('href') || linkParent.getAttribute('aria-label') || '';
+            } else if (buttonParent) {
+                context.isFunctional = true;
+                context.functionalRole = 'button';
+                context.destination = buttonParent.getAttribute('aria-label') || buttonParent.innerText?.trim() || buttonParent.type || 'Button trigger';
+            }
+        }
 
         const TEXT_BLOCKS = ['core/paragraph', 'core/heading', 'core/list', 'core/quote'];
 
@@ -1953,12 +2225,21 @@
     // .elementor-element wrappers for text — the Elementor equivalent of the
     // Chrome extension's DOM-based extractImageContext().
     function getElementorPageContext() {
-        const context = { isFunctional: false, functionalRole: '', destination: '', paragraphsBefore: '', paragraphsAfter: '' };
+        const context = { isFunctional: false, functionalRole: '', destination: '', destinationTitle: '', paragraphsBefore: '', paragraphsAfter: '' };
         if (!window.elementor?.selection) return context;
 
         try {
             const el = elementor.selection.getElements()[0];
             if (!el || !el.id) return context;
+
+            // Direct model settings inspection
+            const settings = el.model?.get('settings');
+            const linkSettings = settings?.get ? settings.get('link') : settings?.link;
+            if (linkSettings?.url) {
+                context.isFunctional = true;
+                context.functionalRole = 'link';
+                context.destination = linkSettings.url;
+            }
 
             const iframeDoc = document.querySelector('#elementor-preview-iframe')?.contentDocument;
             if (!iframeDoc) return context;
@@ -1966,12 +2247,18 @@
             const widgetEl = iframeDoc.querySelector(`[data-id="${el.id}"]`);
             if (!widgetEl) return context;
 
-            // 1. Functional role check (image wrapped in a link)
+            // 1. Functional role check (image wrapped in a link or button)
             const linkParent = widgetEl.querySelector('a') || widgetEl.closest('a');
+            const buttonParent = widgetEl.querySelector('button, [role="button"]') || widgetEl.closest('button, [role="button"]');
             if (linkParent) {
                 context.isFunctional = true;
                 context.functionalRole = 'link';
-                context.destination = linkParent.getAttribute('href') || linkParent.getAttribute('aria-label') || '';
+                context.destination = linkParent.getAttribute('href') || linkParent.getAttribute('aria-label') || context.destination || '';
+                return context;
+            } else if (buttonParent) {
+                context.isFunctional = true;
+                context.functionalRole = 'button';
+                context.destination = buttonParent.getAttribute('aria-label') || buttonParent.innerText?.trim() || 'Interactive button';
                 return context;
             }
 
@@ -2029,7 +2316,7 @@
 
         // Check if a block is an image block with missing alt
         function checkBlockOnLeave(clientId) {
-            if (!clientId) return;
+            if (!clientId || suppressBlockLeaveCheck || document.getElementById('polly-enforcement-overlay')) return;
             try {
                 const block = wp.data.select('core/block-editor').getBlock(clientId);
                 if (!block || block.name !== 'core/image') return;
@@ -2049,9 +2336,11 @@
                         null,
                         'This image has no alt text. Blind and low-vision visitors won\'t know what it shows.',
                         () => {
+                            suppressBlockLeaveCheck = true;
                             // 1. Re-select the block and open the sidebar layout tree
                             wp.data.dispatch('core/block-editor').selectBlock(clientId);
                             wp.data.dispatch('core/edit-post')?.openGeneralSidebar('edit-post/block');
+                            setTimeout(() => { suppressBlockLeaveCheck = false; }, 500);
 
                             // 2. Wait a brief cycle for the sidebar elements to draw into the DOM
                             setTimeout(() => {
@@ -2136,6 +2425,7 @@
                 }
                 if (!field.id) field.id = 'polly-gutenberg-field-' + id;
                 btn.dataset.for = field.id;
+                activeClientId = getBlockData()?.clientId || activeClientId;
                 const pageContext = getGutenbergPageContext(getBlockData());
                 renderPageContext(pageContext, field.closest('.components-base-control'), 'beforebegin');
                 triggerGeneration(field, String(id), pageContext);
@@ -2160,6 +2450,7 @@
 
             // Sync initial decorative state from block attributes OR underlying attachment fallback model
             const initialBlock = getBlockData();
+            let activeClientId = initialBlock?.clientId || null;
             let attachmentIsDecorative = false;
             const attachId = getAttachmentId();
             if (attachId && window.wp?.media?.attachment) {
@@ -2223,10 +2514,10 @@
                 updateButtonLabel(field);
                 
                 // Also sync alt text back to block attributes
-                const block = getBlockData();
-                if (block) {
+                const targetClientId = activeClientId || getBlockData()?.clientId;
+                if (targetClientId) {
                     wp.data.dispatch('core/block-editor').updateBlockAttributes(
-                        block.clientId,
+                        targetClientId,
                         { alt: field.value }
                     );
                 }
@@ -2415,7 +2706,8 @@
             return;
         }
 
-        let isLockedByPolly = false;
+        let wasSaving = false;
+        let bypassCompliance = false;
 
         wp.data.subscribe(() => {
             try {
@@ -2425,49 +2717,50 @@
                 const isSaving = editorSelect.isSavingPost();
                 const isPublishing = editorSelect.isPublishingPost();
                 const isAutosaving = editorSelect.isAutosavingPost();
-                
-                // Do not intercept background autosaves
+
                 if (isAutosaving) return;
 
-                if ((isSaving || isPublishing) && !isLockedByPolly) {
-                    const allBlocks = wp.data.select('core/block-editor').getBlocks();
-                    
-                    const missingImageBlocks = [];
+                const justStartedSaving = (isSaving || isPublishing) && !wasSaving;
+                wasSaving = isSaving || isPublishing;
 
-                    function findUnaltedImages(blocksList) {
-                        blocksList.forEach(block => {
-                            if (block.name === 'core/image') {
-                                const alt = block.attributes?.alt ?? '';
-                                const isDeco = block.attributes?.className?.includes('is-decorative') || false;
-                                if (!alt.trim() && !isDeco) {
-                                    missingImageBlocks.push(block);
-                                }
+                if (!justStartedSaving) return;
+
+                if (bypassCompliance) {
+                    bypassCompliance = false;
+                    return;
+                }
+
+                const allBlocks = wp.data.select('core/block-editor').getBlocks();
+                const missingImageBlocks = [];
+
+                function findUnaltedImages(blocksList) {
+                    blocksList.forEach(block => {
+                        if (block.name === 'core/image') {
+                            const alt = block.attributes?.alt ?? '';
+                            const isDeco = block.attributes?.className?.includes('is-decorative') || false;
+                            if (!alt.trim() && !isDeco) {
+                                missingImageBlocks.push(block);
                             }
-                            if (block.innerBlocks && block.innerBlocks.length > 0) {
-                                findUnaltedImages(block.innerBlocks);
-                            }
-                        });
-                    }
-                    
+                        }
+                        if (block.innerBlocks && block.innerBlocks.length > 0) {
+                            findUnaltedImages(block.innerBlocks);
+                        }
+                    });
+                }
+
                     findUnaltedImages(allBlocks);
 
                     if (missingImageBlocks.length > 0) {
-                        isLockedByPolly = true;
-                        
-                        // Fire lock command immediately
-                        wp.data.dispatch('core/editor').lockPostSaving('polly-compliance-lock');
+                    wp.data.dispatch('core/editor').lockPostSaving('polly-compliance-lock');
 
-                        showGlobalEnforcementModal(missingImageBlocks, () => {
-                            wp.data.dispatch('core/editor').unlockPostSaving('polly-compliance-lock');
-                            
-                            wp.data.dispatch('core/editor').savePost();
-                            setTimeout(() => { isLockedByPolly = false; }, 2000);
-                        }, () => {
-                            wp.data.dispatch('core/editor').unlockPostSaving('polly-compliance-lock');
-                            isLockedByPolly = false;
-                            startPollyWalkthrough(missingImageBlocks);
-                        });
-                    }
+                    showGlobalEnforcementModal(missingImageBlocks, () => {
+                        bypassCompliance = true;
+                        wp.data.dispatch('core/editor').unlockPostSaving('polly-compliance-lock');
+                        wp.data.dispatch('core/editor').savePost();
+                    }, () => {
+                        wp.data.dispatch('core/editor').unlockPostSaving('polly-compliance-lock');
+                        startPollyWalkthrough(missingImageBlocks);
+                    });
                 }
             } catch (err) {
                 console.warn('Asynchronous Gutenberg compliance engine failure:', err);
@@ -2533,9 +2826,11 @@
             }
 
             const currentBlock = blocks[index];
+            suppressBlockLeaveCheck = true;
             
             // Step 1: Programmatically select the block inside Gutenberg context
             wp.data.dispatch('core/block-editor').selectBlock(currentBlock.clientId);
+            setTimeout(() => { suppressBlockLeaveCheck = false; }, 500);
             
             // Step 2: Scroll the editor view surface targeting the current selected target block nodes
             setTimeout(() => {
@@ -2910,18 +3205,25 @@
                 });
             }
 
-            textarea.addEventListener('input', () => {
-                if (activeWidget?.model) {
                     const currentImg = activeWidget.model.get('settings')?.get('image') || {};
-                    activeWidget.model.setSetting('image', { ...currentImg, alt: textarea.value });
-                }
-            });
+                    if ((currentImg.alt || '') === textarea.value) return;
+                    const targetContainer = activeWidget.getContainer ? activeWidget.getContainer() : activeWidget;
+                    try {
+                        $e.run('document/elements/settings', {
+                            container: targetContainer,
+                            settings: { image: { ...currentImg, alt: textarea.value } }
+                        });
+                        $e.internal('document/save/set-is-modified', { status: true });
+                    } catch (err) {
+                        console.warn('🦜 POLLY: command path failed, using model fallback:', err);
+                        activeWidget.model.setSetting('image', { ...currentImg, alt: textarea.value });
+                    }
 
             initPolly();
         });
 
         const panelEl = document.getElementById('elementor-panel') || document.body;
-    panelObserver.observe(panelEl, { childList: true, subtree: true, attributes: true, characterData: true });
+    panelObserver.observe(panelEl, { childList: true, subtree: true });
 }
 
 initElementorSidebarPanel();

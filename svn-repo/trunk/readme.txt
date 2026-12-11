@@ -2,8 +2,8 @@
 Contributors: seamonsterdeneb
 Tags: accessibility, alt text, gemini ai, image descriptions, a11y
 Requires at least: 6.0
-Tested up to: 7.1
-Stable tag: 1.2.0
+Tested up to: 7.2
+Stable tag: 1.6.0
 Requires PHP: 7.4
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -40,10 +40,40 @@ No. Google AI Studio offers a generous free tier that is perfect for standard co
 = Does this plugin automatically modify images without my consent? =
 Never. Polly Alt operates on a strict human-in-the-loop review architecture. The AI makes suggestions, but an administrator must explicitly review, polish, and approve a choice before the database fields are updated.
 
+= Why is the Publish/Update button greyed out after I apply alt text in Elementor? =
+
+Your change is pending even if the button looks inactive. Click into any other element or make a small change to enable it, then Publish/Update to save.
+
+= I changed an image's alt text in the Media Library, but an Elementor page still shows the old one. =
+
+Elementor caches rendered output. Clear it under Elementor > Tools > Regenerate Files & Data. Alt text saved for a specific spot on a page (the instance picker) refreshes automatically.
+
 == Changelog ==
 
+= 1.6.0 =
+* Compatibility: Confirmed full compatibility with WordPress 7.2 and PHP 8.6.
+* Fix: Re-editing or clearing alt text in the Classic Editor now updates the live image markup so subsequent changes save reliably.
+= 1.5.0 =
+* New: Per-instance alt text with Elementor. Back up before updating.
+* New: Elementor instance alt text now displays on the front end, with Element Caching on.
+* Fix: Saved page content is now slashed correctly, so quotes and backslashes in alt text or block data no longer get stripped.
+* Fix: The "next image missing alt" prompt no longer loops after saving instance-specific alt text.
+* Fix: Elementor sidebar edits now go through Elementor's command system.
+* Removed: Debug logging.
+
+= 1.4.0 =
+* **Context Awareness:** Automatically reads surrounding headings and paragraphs in Gutenberg, Elementor, and Classic editors to steer AI descriptions toward page context.
+* **Per-Instance Alt Text:** Scans and applies unique alternative descriptions to specific image occurrences across posts without overwriting global attachment defaults.
+* **Functional Image Accommodation:** Detects linked images and buttons, directing Gemini to write destination- and action-oriented alt text.
+* **"Make it Fit" Character Compression:** One-click AI budget compression to keep descriptions under the ideal 125-character budget.
+* **Side-by-Side Revision Assistant:** Added a diff assistant card to inspect, copy from, or revert inline alt text edits.
+* **Publish & Save Compliance Wizard:** Page-wide interceptor in Gutenberg and Elementor that steps you through missing alt text before publishing.
+* **Dynamic Model Fetching:** Automatically fetches live Gemini vision models directly from Google AI Studio API with transient caching.
+* **Drag-and-Drop Batch Upload Alerts:** Instant prompts when newly uploaded batch media items require alt text.
+* **Media Library List View Column:** Added custom column for inline editing and AI generation directly in the WordPress Media Library list layout.
+
 = 1.0.0 =
-* Launching Polly Alt v1.0.0 — Complete integration with Gutenberg and Elementor modalities.
+* **Launching Polly Alt v1.0.0** — Complete integration with Gutenberg and Elementor modalities.
 
 == External services ==
 
